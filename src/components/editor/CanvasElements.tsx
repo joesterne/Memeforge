@@ -8,13 +8,44 @@ import { ensureFontLoaded } from "./FontPickerDropdown";
 
 export const CanvasImage = memo(
   ({ obj, setSelectedId, handleDragEnd, handleTransformEnd, dragBoundFunc }: any) => {
-    const getProxiedUrl = (url: string | undefined | null) => {
-      if (!url) return "";
-      if (url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("/")) return url;
-      return `/api/proxy-image?url=${encodeURIComponent(url)}`;
-    };
+    const [attempt, setAttempt] = useState(0);
+    useEffect(() => {
+      setAttempt(0);
+    }, [obj.url]);
 
-    const [img] = useImage(getProxiedUrl(obj.url), "anonymous");
+    const candidates: Array<{ url: string; crossOrigin?: "anonymous" }> = [];
+    if (obj.url) {
+      if (
+        obj.url.startsWith("data:") ||
+        obj.url.startsWith("blob:") ||
+        obj.url.startsWith("/")
+      ) {
+        candidates.push({ url: obj.url });
+      } else {
+        if (obj.url.startsWith("https://")) {
+          candidates.push({
+            url: `/api/proxy-image?url=${encodeURIComponent(obj.url)}`,
+            crossOrigin: "anonymous",
+          });
+        }
+        candidates.push({
+          url: `https://images.weserv.nl/?url=${encodeURIComponent(obj.url)}&output=webp`,
+          crossOrigin: "anonymous",
+        });
+        candidates.push({ url: obj.url, crossOrigin: "anonymous" });
+        candidates.push({ url: obj.url });
+      }
+    }
+
+    const current = candidates[attempt] || { url: "", crossOrigin: undefined };
+    const [img, status] = useImage(current.url, current.crossOrigin);
+
+    useEffect(() => {
+      if (status === "failed" && attempt < candidates.length - 1) {
+        setAttempt((prev) => prev + 1);
+      }
+    }, [status, attempt, candidates.length]);
+
     const imageRef = useRef<any>(null);
     const handleSelect = useCallback(
       () => setSelectedId(obj.id),
@@ -23,7 +54,11 @@ export const CanvasImage = memo(
 
     useEffect(() => {
       if (img && imageRef.current) {
-        imageRef.current.cache();
+        try {
+          imageRef.current.cache();
+        } catch {
+          // Skip Konva cache if fallback image lacks CORS headers
+        }
       }
     }, [img, obj.filter, obj.scaleX, obj.scaleY, obj.rotation]);
 
@@ -128,29 +163,29 @@ export const AIMemeChatInput = memo(
     return (
       <div className="flex flex-col gap-2">
         <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest pl-1 block">
-          AI Meme Chat
+          AI Meme From Scratch
         </label>
         <div className="flex flex-col gap-2 p-3 bg-indigo-500/5 border border-indigo-500/20 rounded-xl">
           <textarea
-            placeholder="Describe a meme idea here (e.g. 'A cat working late on a friday')..."
+            placeholder="Describe a brand new meme image & joke (e.g. 'A cat working late on a friday')..."
             value={aiPrompt}
             onChange={(e) => setAiPrompt(e.target.value)}
-            className="w-full bg-zinc-950/50 border border-white/10 rounded-lg p-3 text-sm text-white appearance-none min-h-[80px] resize-none"
+            className="w-full bg-zinc-950/50 border border-white/10 rounded-lg p-3 text-sm text-white appearance-none min-h-[72px] resize-none"
           />
           <button
             onClick={() => onGenerateMeme(aiPrompt)}
             disabled={generatingAI || !aiPrompt}
-            className="flex font-bold text-xs uppercase tracking-wider items-center justify-center py-2 px-4 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg transition-all disabled:opacity-50"
+            className="flex font-bold text-xs uppercase tracking-wider items-center justify-center py-2 px-4 bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-white rounded-lg transition-all disabled:opacity-50"
           >
             {generatingAI ? (
               <div className="flex items-center gap-2">
                 <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                Thinking...
+                Creating...
               </div>
             ) : (
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-amber-400" />
-                Generate Meme
+                Create New Meme
               </div>
             )}
           </button>

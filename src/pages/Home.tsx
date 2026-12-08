@@ -4,6 +4,7 @@ import {
   useMemo,
   useCallback,
   useDeferredValue,
+  useRef,
 } from "react";
 import { Link, useNavigate } from "react-router";
 import {
@@ -22,6 +23,13 @@ import {
   Download,
   CheckCircle2,
   Loader2,
+  Bot,
+  Code2,
+  X,
+  Copy,
+  Check,
+  ArrowRight,
+  AlertCircle,
 } from "lucide-react";
 import { useAuth } from "../contexts/AuthContext";
 import {
@@ -40,7 +48,7 @@ import {
   handleFirestoreError,
   OperationType,
 } from "../lib/firebaseErrorHandler";
-import SearchBar from "../components/SearchBar";
+import SearchBar, { type SearchMode } from "../components/SearchBar";
 import TemplateCard from "../components/TemplateCard";
 import UploadTemplateModal from "../components/UploadTemplateModal";
 import { InfiniteScrollLoader } from "../components/InfiniteScrollLoader";
@@ -54,6 +62,16 @@ import TrendingTagsBar, {
   TRENDING_TAGS,
   matchesTrendingTag,
 } from "../components/TrendingTagsBar";
+import {
+  isWebMCPSupported,
+  registerMemeForgeWebMCPTools,
+} from "../lib/webmcp";
+import {
+  fetchWithRetry,
+  saveTemplatesBackup,
+  loadTemplatesBackup,
+} from "../lib/apiClient";
+import { FALLBACK_MEME_TEMPLATES } from "../data/fallbackTemplates";
 
 interface MemeTemplate {
   id: string;
@@ -64,6 +82,39 @@ interface MemeTemplate {
   height: number;
   box_count: number;
   dateAdded?: string;
+  editorUrl?: string;
+  matchScore?: number;
+  matchReason?: string;
+  is_video?: boolean;
+}
+
+interface AgentSuggestedCaption {
+  templateHint: string;
+  topText: string;
+  bottomText: string;
+}
+
+interface AgentSearchResponse {
+  success: boolean;
+  query: string;
+  agent: {
+    model: string;
+    intentSummary: string;
+    searchKeywords: string[];
+    matchedTemplateNames: string[];
+    recommendedTag: string;
+    suggestedCaptions: AgentSuggestedCaption[];
+  };
+  results: {
+    templates: MemeTemplate[];
+    gifs: MemeTemplate[];
+  };
+  meta?: {
+    totalTemplates: number;
+    totalGifs: number;
+    type: string;
+    cached?: boolean;
+  };
 }
 
 type SortOption = "trending" | "recent" | "new" | "date_added" | "favorites" | "rating";
@@ -79,6 +130,12 @@ export default function Home() {
   const [templates, setTemplates] = useState<MemeTemplate[]>(cachedMemes || []);
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search);
+  const [searchMode, setSearchMode] = useState<SearchMode>("keyword");
+  const [agentLoading, setAgentLoading] = useState(false);
+  const [agentError, setAgentError] = useState<string | null>(null);
+  const [agentResult, setAgentResult] = useState<AgentSearchResponse | null>(null);
+  const [showAgentApiModal, setShowAgentApiModal] = useState(false);
+  const [copiedEndpoint, setCopiedEndpoint] = useState<string | null>(null);
   const [selectedTag, setSelectedTag] = useState<string>("all");
   const [activeTab, setActiveTab] = useState<"still" | "gif" | "library">("still");
   const [isImporting, setIsImporting] = useState(false);
@@ -93,6 +150,7 @@ export default function Home() {
   const GIFS_PER_PAGE = 20;
 
   useEffect(() => {
+    if (searchMode === "agent") return;
     let abortController: AbortController | null = null;
     let timeoutId: any;
     if (activeTab === "gif") {
@@ -103,18 +161,26 @@ export default function Home() {
         abortController = new AbortController();
         try {
           const query = deferredSearch.trim() || "trending meme";
-          const res = await fetch(
+          let res = await fetchWithRetry(
             `/api/search-gifs?q=${encodeURIComponent(query)}`,
-            {
-              signal: abortController.signal,
-            },
+            { signal: abortController.signal },
+            { retries: 1, timeoutMs: 10000 },
           );
-          const data = await res.json();
-          if (data.success) {
+          let data = await res.json().catch(() => null);
+          if (!res.ok || !data?.success) {
+            // Backup: try Google GIF search endpoint directly
+            res = await fetchWithRetry(
+              `/api/search-google-gifs?q=${encodeURIComponent(query)}`,
+              { signal: abortController.signal },
+              { retries: 1, timeoutMs: 12000 },
+            );
+            data = await res.json().catch(() => null);
+          }
+          if (data?.success) {
             setGifs(data.gifs || []);
             setNextGifPos(data.next || "");
           } else {
-            console.error("GIF API Error:", data.error);
+            console.error("GIF API Error:", data?.error || "GIF search unavailable");
           }
         } catch (e: any) {
           if (e.name !== "AbortError") {
@@ -130,12 +196,13 @@ export default function Home() {
         setSearchingWeb(true);
         abortController = new AbortController();
         try {
-          const res = await fetch(
+          const res = await fetchWithRetry(
             `/api/search-memes?q=${encodeURIComponent(deferredSearch.trim())}`,
-            { signal: abortController.signal }
+            { signal: abortController.signal },
+            { retries: 1, timeoutMs: 12000 },
           );
-          const data = await res.json();
-          if (data.success && Array.isArray(data.memes)) {
+          const data = await res.json().catch(() => null);
+          if (data?.success && Array.isArray(data.memes)) {
             const queryStr = deferredSearch.trim();
             const memesWithQuery = data.memes.map((m: any) => ({ ...m, _query: queryStr }));
             setTemplates((prev) => {
@@ -160,18 +227,20 @@ export default function Home() {
       if (timeoutId) clearTimeout(timeoutId);
       if (abortController) abortController.abort();
     };
-  }, [activeTab, deferredSearch]);
+  }, [activeTab, deferredSearch, searchMode]);
 
   const fetchMoreGifs = useCallback(async () => {
     if (!nextGifPos || loadingGifs) return;
     setLoadingGifs(true);
     try {
       const query = deferredSearch.trim() || "trending meme";
-      const res = await fetch(
-        `/api/search-gifs?q=${encodeURIComponent(query)}&pos=${encodeURIComponent(nextGifPos)}`
+      const res = await fetchWithRetry(
+        `/api/search-gifs?q=${encodeURIComponent(query)}&pos=${encodeURIComponent(nextGifPos)}`,
+        undefined,
+        { retries: 1, timeoutMs: 10000 },
       );
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (data?.success) {
         setGifs(prev => {
           const existingIds = new Set(prev.map(g => g.id));
           const newGifs = (data.gifs || []).filter((g: any) => !existingIds.has(g.id));
@@ -192,31 +261,44 @@ export default function Home() {
     setImportProgress({ current: 0, total: BOOKMARKS.length });
 
     let current = 0;
-    for (const bookmark of BOOKMARKS) {
-      try {
-        const res = await fetch(`/api/search-gifs?q=${encodeURIComponent(bookmark)}`);
-        const data = await res.json();
-        if (data.success && data.gifs && data.gifs.length > 0) {
-          const firstGif = data.gifs[0];
-          
-          // Check if it already exists in DB
-          const existing = await localdb.savedGifs.where('query').equals(bookmark).first();
-          if (!existing) {
-            await localdb.savedGifs.add({
-              tenorId: firstGif.id,
-              url: firstGif.url,
-              previewUrl: firstGif.url,
-              title: firstGif.name || bookmark,
-              query: bookmark,
-              importedAt: Date.now()
-            });
+    const BATCH_SIZE = 5;
+    for (let i = 0; i < BOOKMARKS.length; i += BATCH_SIZE) {
+      const batch = BOOKMARKS.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (bookmark) => {
+          try {
+            const res = await fetchWithRetry(
+              `/api/search-gifs?q=${encodeURIComponent(bookmark)}`,
+              undefined,
+              { retries: 1, timeoutMs: 8000 },
+            );
+            const data = await res.json();
+            if (data.success && data.gifs && data.gifs.length > 0) {
+              const firstGif = data.gifs[0];
+
+              const existing = await localdb.savedGifs
+                .where("query")
+                .equals(bookmark)
+                .first();
+              if (!existing) {
+                await localdb.savedGifs.add({
+                  tenorId: firstGif.id,
+                  url: firstGif.url,
+                  previewUrl: firstGif.url,
+                  title: firstGif.name || bookmark,
+                  query: bookmark,
+                  importedAt: Date.now(),
+                });
+              }
+            }
+          } catch (e) {
+            console.error("Failed to import bookmark:", bookmark, e);
+          } finally {
+            current++;
+            setImportProgress({ current, total: BOOKMARKS.length });
           }
-        }
-      } catch (e) {
-        console.error("Failed to import bookmark:", bookmark, e);
-      }
-      current++;
-      setImportProgress({ current, total: BOOKMARKS.length });
+        }),
+      );
     }
     
     setIsImporting(false);
@@ -268,89 +350,129 @@ export default function Home() {
     }
 
     setLoading(true);
-    let trendsList: string[] = cachedTrends || [];
 
-    if (!cachedTrends || force) {
+    // Run Trends, Imgflip catalog, and Firestore custom templates in parallel
+    const trendsPromise: Promise<string[]> = (!cachedTrends || force)
+      ? fetchWithRetry(
+          `/api/trending-searches${force ? "?force=true" : ""}`,
+          undefined,
+          { retries: 1, timeoutMs: 8000 },
+        )
+          .then(async (res) => {
+            if (!res.ok) return cachedTrends || [];
+            const trendsData = await res.json();
+            if (trendsData.success && Array.isArray(trendsData.terms)) {
+              cachedTrends = trendsData.terms;
+              return trendsData.terms as string[];
+            }
+            return cachedTrends || [];
+          })
+          .catch((e) => {
+            console.error("Failed to fetch Google Trends", e);
+            return cachedTrends || [];
+          })
+      : Promise.resolve(cachedTrends);
+
+    const imgflipPromise: Promise<{ memes: MemeTemplate[]; usedBackup: boolean }> = (async () => {
       try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
-        const trendsRes = await fetch(`/api/trending-searches${force ? "?force=true" : ""}`, {
-          signal: controller.signal,
-        });
-        clearTimeout(timeoutId);
-
-        if (trendsRes.ok) {
-          const trendsData = await trendsRes.json();
-          if (trendsData.success && Array.isArray(trendsData.terms)) {
-            trendsList = trendsData.terms;
-            cachedTrends = trendsList;
-          }
+        const res = await fetchWithRetry(
+          "https://api.imgflip.com/get_memes",
+          undefined,
+          { retries: 1, timeoutMs: 8000 },
+        );
+        if (!res.ok) throw new Error(`Imgflip API failed (${res.status})`);
+        const data = await res.json();
+        if (data.success && Array.isArray(data.data?.memes) && data.data.memes.length > 0) {
+          const baseTime = Date.now();
+          const parsed = data.data.memes.map((m: any, idx: number) => ({
+            ...m,
+            dateAdded: new Date(baseTime - idx * 3600000).toISOString(),
+          }));
+          saveTemplatesBackup(parsed);
+          return { memes: parsed, usedBackup: false };
         }
-      } catch (e) {
-        console.error("Failed to fetch Google Trends", e);
+        throw new Error("Invalid response from Imgflip");
+      } catch (primaryErr) {
+        console.warn("Primary Imgflip fetch failed, trying server backup:", primaryErr);
+        try {
+          const backupRes = await fetchWithRetry(
+            "/api/templates?limit=100",
+            undefined,
+            { retries: 1, timeoutMs: 8000 },
+          );
+          if (backupRes.ok) {
+            const backupData = await backupRes.json();
+            if (backupData.success && Array.isArray(backupData.templates) && backupData.templates.length > 0) {
+              return { memes: backupData.templates as MemeTemplate[], usedBackup: true };
+            }
+          }
+        } catch (serverBackupErr) {
+          console.warn("Server /api/templates backup failed:", serverBackupErr);
+        }
+
+        const localBackup = loadTemplatesBackup<MemeTemplate>();
+        if (localBackup && localBackup.length > 0) {
+          return { memes: localBackup, usedBackup: true };
+        }
+
+        return {
+          memes: FALLBACK_MEME_TEMPLATES.map((t) => ({ ...t })),
+          usedBackup: true,
+        };
       }
-    }
+    })();
+
+    const firestorePromise: Promise<MemeTemplate[]> =
+      db && db.app.options.projectId !== "MOCK"
+        ? getDocs(query(collection(db, "templates"), orderBy("createdAt", "desc"), limit(50)))
+            .then((snaps) =>
+              snaps.docs.map((d) => ({
+                id: d.id,
+                ...d.data(),
+                dateAdded: d.data().createdAt || new Date().toISOString(),
+              })) as MemeTemplate[]
+            )
+            .catch((err) => {
+              handleFirestoreError(err, OperationType.LIST, "templates");
+              return [];
+            })
+        : Promise.resolve([]);
 
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 10000);
-      const res = await fetch("https://api.imgflip.com/get_memes", {
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
+      const [trendsList, { memes: baseMemes, usedBackup }, customTemplates] =
+        await Promise.all([trendsPromise, imgflipPromise, firestorePromise]);
 
-      if (!res.ok) throw new Error("Imgflip API failed");
-
-      const data = await res.json();
-      if (data.success && data.data?.memes) {
-        let memes = data.data.memes.map((m: any) => ({
-          ...m,
-          dateAdded: new Date(
-            Date.now() - Math.random() * 10000000000,
-          ).toISOString(),
-        }));
-
-        if (trendsList.length > 0) {
-          const boostScore = (name: string) => {
-            let matchCount = 0;
-            const lowerName = name.toLowerCase();
-            for (const term of trendsList) {
-              if (lowerName.includes(term.toLowerCase())) matchCount++;
-            }
-            return matchCount + (force ? Math.random() * 0.5 : 0);
-          };
-          memes.sort(
-            (a: any, b: any) => boostScore(b.name) - boostScore(a.name),
-          );
-        } else if (force) {
-          memes.sort(() => Math.random() - 0.5);
-        }
-
-        // Fetch custom templates from Firestore
-        if (db && db.app.options.projectId !== "MOCK") {
-          try {
-            const snaps = await getDocs(query(collection(db, "templates"), orderBy("createdAt", "desc"), limit(50)));
-            const customTemplates = snaps.docs.map(doc => ({
-              id: doc.id,
-              ...doc.data(),
-              dateAdded: doc.data().createdAt || new Date().toISOString()
-            })) as MemeTemplate[];
-            
-            // Prepend custom templates
-            memes = [...customTemplates, ...memes];
-          } catch (err) {
-            handleFirestoreError(err, OperationType.LIST, "templates");
+      let memes = [...baseMemes];
+      if (trendsList.length > 0) {
+        const lowerTerms = trendsList.map((t) => t.toLowerCase());
+        const scoreMap = new Map<string, number>();
+        for (const m of memes) {
+          const lowerName = m.name.toLowerCase();
+          let matchCount = 0;
+          for (const term of lowerTerms) {
+            if (lowerName.includes(term)) matchCount++;
           }
+          scoreMap.set(m.id, matchCount + (force ? Math.random() * 0.5 : 0));
         }
+        memes.sort((a, b) => (scoreMap.get(b.id) ?? 0) - (scoreMap.get(a.id) ?? 0));
+      } else if (force) {
+        memes.sort(() => Math.random() - 0.5);
+      }
 
-        cachedMemes = memes;
-        setTemplates(memes);
-      } else {
-        throw new Error("Invalid response from Imgflip");
+      if (customTemplates.length > 0) {
+        memes = [...customTemplates, ...memes];
+      }
+
+      cachedMemes = memes;
+      setTemplates(memes);
+      if (usedBackup) {
+        toast.info("Using backup meme catalog while Imgflip is unavailable.");
       }
     } catch (err) {
       console.error("Memes fetch error:", err);
-      toast.error("Failed to load trending templates.");
+      const fallback = FALLBACK_MEME_TEMPLATES.map((t) => ({ ...t }));
+      setTemplates(fallback);
+      toast.info("Loaded built-in meme catalog.");
     } finally {
       setLoading(false);
     }
@@ -361,20 +483,24 @@ export default function Home() {
     setSearchingWeb(true);
     setWebResultFetched(false);
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000);
-
       const endpoint =
         activeTab === "gif"
           ? `/api/search-google-gifs?q=${encodeURIComponent(search)}`
           : `/api/search-memes?q=${encodeURIComponent(search)}`;
 
-      const res = await fetch(endpoint, { signal: controller.signal });
-      clearTimeout(timeoutId);
+      let res = await fetchWithRetry(endpoint, undefined, { retries: 1, timeoutMs: 15000 });
+      let data = await res.json().catch(() => null);
 
-      if (!res.ok) throw new Error("Web search request failed");
+      if ((!res.ok || !data?.success) && activeTab === "gif") {
+        res = await fetchWithRetry(
+          `/api/search-gifs?q=${encodeURIComponent(search)}`,
+          undefined,
+          { retries: 1, timeoutMs: 12000 },
+        );
+        data = await res.json().catch(() => null);
+      }
 
-      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "Web search request failed");
 
       if (activeTab === "gif") {
         if (data.success && Array.isArray(data.gifs)) {
@@ -428,21 +554,22 @@ export default function Home() {
     if (!search) return;
     setGeneratingAI(true);
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 20000); // 20s timeout for generation
-      const res = await fetch("/api/generate-meme", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: search }),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
+      const res = await fetchWithRetry(
+        "/api/generate-meme",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: search }),
+        },
+        { retries: 1, timeoutMs: 25000 },
+      );
 
-      if (!res.ok) throw new Error("AI Generator request failed");
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || "AI Generator request failed");
+      }
 
-      const data = await res.json();
-
-      if (data.success && data.imageUrl) {
+      if (data?.success && data.imageUrl) {
         const aiMeme = {
           id: `ai_${Date.now()}`,
           name: `AI: ${search}`,
@@ -456,9 +583,9 @@ export default function Home() {
         setRecentIds((prev) => [aiMeme.id, ...prev]);
       } else {
         toast.error(
-          data.error?.includes("API key")
+          data?.error?.includes("API key")
             ? "Gemini API key is required. Please add it to your settings."
-            : data.error || "Could not generate image.",
+            : data?.error || "Could not generate image.",
         );
       }
     } catch (e: any) {
@@ -467,7 +594,7 @@ export default function Home() {
         toast.error("AI Generation timed out. Please try again.");
       } else {
         toast.error(
-          "Failed to generate image. Ensure API connections are active.",
+          e?.message || "Failed to generate image. Ensure API connections are active.",
         );
       }
     } finally {
@@ -623,17 +750,175 @@ export default function Home() {
   const handleClearFilters = useCallback(() => {
     setSelectedTag("all");
     setSearch("");
+    setAgentResult(null);
+    setAgentError(null);
   }, []);
 
+  const runAgentSearch = useCallback(
+    async (overrideQuery?: string, overrideType?: "all" | "still" | "gif") => {
+      const targetQuery = (overrideQuery ?? search).trim();
+      if (!targetQuery) {
+        toast.info("Enter a description or mood for the AI Search Agent.");
+        return null;
+      }
+
+      if (overrideQuery !== undefined) {
+        setSearch(overrideQuery);
+      }
+      setSearchMode("agent");
+      setAgentLoading(true);
+      setAgentError(null);
+
+      try {
+        const searchType =
+          overrideType ?? (activeTab === "gif" ? "gif" : "all");
+        const res = await fetchWithRetry(
+          "/api/agent/search",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              query: targetQuery,
+              type: searchType,
+              limit: 20,
+            }),
+          },
+          { retries: 1, timeoutMs: 22000 },
+        );
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          throw new Error(data?.error || "AI agent search failed.");
+        }
+
+        const typed = data as AgentSearchResponse;
+        setAgentResult(typed);
+        setSelectedTag("all");
+
+        const returnedTemplates = typed.results?.templates || [];
+        if (returnedTemplates.length > 0) {
+          setTemplates((prev) => {
+            const incomingIds = new Set(
+              returnedTemplates.map((m) => String(m.id)),
+            );
+            const remaining = prev.filter((p) => !incomingIds.has(String(p.id)));
+            return [...returnedTemplates, ...remaining];
+          });
+        }
+
+        const returnedGifs = typed.results?.gifs || [];
+        if (returnedGifs.length > 0) {
+          setGifs((prev) => {
+            const incomingIds = new Set(returnedGifs.map((g) => String(g.id)));
+            const remaining = prev.filter((p) => !incomingIds.has(String(p.id)));
+            return [...returnedGifs, ...remaining];
+          });
+        }
+
+        return typed;
+      } catch (err: any) {
+        const msg = err?.message || "Failed to run AI agent search.";
+        setAgentError(msg);
+        toast.error(msg);
+        return null;
+      } finally {
+        setAgentLoading(false);
+      }
+    },
+    [search, activeTab],
+  );
+
+  const openSuggestedCaptionInEditor = useCallback(
+    (caption: AgentSuggestedCaption) => {
+      const hintLower = (caption.templateHint || "").toLowerCase();
+      const pool = [
+        ...(agentResult?.results?.templates || []),
+        ...templates,
+      ];
+
+      let matched =
+        pool.find((t) => t.name.toLowerCase() === hintLower) ||
+        pool.find(
+          (t) =>
+            hintLower &&
+            (t.name.toLowerCase().includes(hintLower) ||
+              hintLower.includes(t.name.toLowerCase())),
+        ) ||
+        agentResult?.results?.templates?.[0] ||
+        templates[0];
+
+      if (!matched) {
+        toast.error("No matching template loaded yet.");
+        return;
+      }
+
+      const initialTexts: Array<{ text: string; position: "top" | "bottom" }> = [];
+      if (caption.topText?.trim()) {
+        initialTexts.push({ text: caption.topText.trim(), position: "top" });
+      }
+      if (caption.bottomText?.trim()) {
+        initialTexts.push({ text: caption.bottomText.trim(), position: "bottom" });
+      }
+
+      markRecent(matched.id);
+      navigate(`/editor/template_${matched.id}`, {
+        state: {
+          template: matched,
+          initialTexts,
+        },
+      });
+    },
+    [agentResult, templates, markRecent, navigate],
+  );
+
+  const agentMatchedScoreMap = useMemo(() => {
+    const map = new Map<string, number>();
+    if (agentResult?.results?.templates) {
+      agentResult.results.templates.forEach((t, idx) => {
+        map.set(String(t.id), t.matchScore ?? Math.max(100 - idx, 1));
+      });
+    }
+    return map;
+  }, [agentResult]);
+
+  const recentIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    recentIds.forEach((id, idx) => map.set(id, idx));
+    return map;
+  }, [recentIds]);
+
+  const templateRatingVotes = sortBy === "rating" ? votes : null;
+  const gifRatingVotes = gifSortBy === "rating" ? votes : null;
+
   const sortedAndFilteredTemplates = useMemo(() => {
+    const trimmedSearch = deferredSearch.trim();
+    const lowerSearch = trimmedSearch.toLowerCase();
+    const agentActiveForQuery = Boolean(
+      agentResult &&
+        trimmedSearch &&
+        agentResult.query.toLowerCase() === lowerSearch,
+    );
+
     let result = templates.filter((t) => {
+      const matchesAgent =
+        agentActiveForQuery && agentMatchedScoreMap.has(String(t.id));
       const matchesSearch =
-        !deferredSearch.trim() ||
-        t.name.toLowerCase().includes(deferredSearch.toLowerCase()) || 
-        (t as any)._query === deferredSearch.trim();
-      const matchesTag = selectedTag === "all" || matchesTrendingTag(t.name, selectedTag);
+        !trimmedSearch ||
+        matchesAgent ||
+        t.name.toLowerCase().includes(lowerSearch) ||
+        (t as any)._query === trimmedSearch;
+      const matchesTag =
+        selectedTag === "all" || matchesTrendingTag(t.name, selectedTag);
       return matchesSearch && matchesTag;
     });
+
+    if (agentActiveForQuery && sortBy === "trending") {
+      result.sort((a, b) => {
+        const scoreA = agentMatchedScoreMap.get(String(a.id)) ?? 0;
+        const scoreB = agentMatchedScoreMap.get(String(b.id)) ?? 0;
+        return scoreB - scoreA;
+      });
+      return result;
+    }
 
     // Inject favorites that might not be in the current templates pool
     if (sortBy === "favorites") {
@@ -648,8 +933,8 @@ export default function Home() {
 
       result = favoriteTemplates.filter((t) => {
         const matchesSearch =
-          !deferredSearch.trim() ||
-          t.name.toLowerCase().includes(deferredSearch.toLowerCase());
+          !trimmedSearch ||
+          t.name.toLowerCase().includes(lowerSearch);
         const matchesTag = selectedTag === "all" || matchesTrendingTag(t.name, selectedTag);
         return matchesSearch && matchesTag;
       });
@@ -657,39 +942,48 @@ export default function Home() {
       switch (sortBy) {
         case "recent":
           result.sort((a, b) => {
-            const idxA = recentIds.indexOf(a.id);
-            const idxB = recentIds.indexOf(b.id);
-            if (idxA !== -1 && idxB !== -1) return idxA - idxB;
-            if (idxA !== -1) return -1;
-            if (idxB !== -1) return 1;
-            return 0; // fallback to trending order
+            const idxA = recentIndexMap.get(a.id);
+            const idxB = recentIndexMap.get(b.id);
+            if (idxA !== undefined && idxB !== undefined) return idxA - idxB;
+            if (idxA !== undefined) return -1;
+            if (idxB !== undefined) return 1;
+            return 0;
           });
           break;
         case "new":
           result.sort((a, b) => parseInt(b.id) - parseInt(a.id));
           break;
         case "date_added":
-          result.sort(
-            (a, b) =>
-              new Date(b.dateAdded!).getTime() -
-              new Date(a.dateAdded!).getTime(),
+          result.sort((a, b) =>
+            (b.dateAdded || "").localeCompare(a.dateAdded || ""),
           );
           break;
         case "rating":
-          result.sort((a, b) => {
-            const scoreA = ((votes[a.id]?.upvoters?.length || 0) - (votes[a.id]?.downvoters?.length || 0));
-            const scoreB = ((votes[b.id]?.upvoters?.length || 0) - (votes[b.id]?.downvoters?.length || 0));
-            return scoreB - scoreA;
-          });
+          if (templateRatingVotes) {
+            result.sort((a, b) => {
+              const scoreA = ((templateRatingVotes[a.id]?.upvoters?.length || 0) - (templateRatingVotes[a.id]?.downvoters?.length || 0));
+              const scoreB = ((templateRatingVotes[b.id]?.upvoters?.length || 0) - (templateRatingVotes[b.id]?.downvoters?.length || 0));
+              return scoreB - scoreA;
+            });
+          }
           break;
         case "trending":
         default:
-          // imgflip default order is trending
           break;
       }
     }
     return result;
-  }, [templates, deferredSearch, selectedTag, sortBy, recentIds, favorites]);
+  }, [
+    templates,
+    deferredSearch,
+    selectedTag,
+    sortBy,
+    recentIndexMap,
+    favorites,
+    templateRatingVotes,
+    agentResult,
+    agentMatchedScoreMap,
+  ]);
 
   const sortedAndFilteredGifs = useMemo(() => {
     let result = [...gifs];
@@ -699,6 +993,7 @@ export default function Home() {
     }
 
     if (gifSortBy === "favorites") {
+      const lowerSearch = deferredSearch.toLowerCase();
       const favoriteTemplates = Object.values(favorites)
         .filter((f) => f.templateId.startsWith("gif_"))
         .map((f) => ({
@@ -712,22 +1007,21 @@ export default function Home() {
         }));
 
       result = favoriteTemplates.filter((t) =>
-        t.name.toLowerCase().includes(deferredSearch.toLowerCase()),
+        t.name.toLowerCase().includes(lowerSearch),
       );
     } else {
       switch (gifSortBy) {
         case "recent":
           result.sort((a, b) => {
-            const idxA = recentIds.indexOf(a.id);
-            const idxB = recentIds.indexOf(b.id);
-            if (idxA !== -1 && idxB !== -1) return idxA - idxB;
-            if (idxA !== -1) return -1;
-            if (idxB !== -1) return 1;
-            return 0; // fallback
+            const idxA = recentIndexMap.get(a.id);
+            const idxB = recentIndexMap.get(b.id);
+            if (idxA !== undefined && idxB !== undefined) return idxA - idxB;
+            if (idxA !== undefined) return -1;
+            if (idxB !== undefined) return 1;
+            return 0;
           });
           break;
         case "new":
-          // GIFs often don't have integer IDs from Tenor the same way Imgflip does, but just in case:
           result.sort((a, b) => {
             const valA = parseInt(a.id.replace("gif_", ""));
             const valB = parseInt(b.id.replace("gif_", ""));
@@ -736,18 +1030,18 @@ export default function Home() {
           });
           break;
         case "date_added":
-          result.sort(
-            (a, b) =>
-              new Date(b.dateAdded!).getTime() -
-              new Date(a.dateAdded!).getTime(),
+          result.sort((a, b) =>
+            (b.dateAdded || "").localeCompare(a.dateAdded || ""),
           );
           break;
         case "rating":
-          result.sort((a, b) => {
-            const scoreA = ((votes[a.id]?.upvoters?.length || 0) - (votes[a.id]?.downvoters?.length || 0));
-            const scoreB = ((votes[b.id]?.upvoters?.length || 0) - (votes[b.id]?.downvoters?.length || 0));
-            return scoreB - scoreA;
-          });
+          if (gifRatingVotes) {
+            result.sort((a, b) => {
+              const scoreA = ((gifRatingVotes[a.id]?.upvoters?.length || 0) - (gifRatingVotes[a.id]?.downvoters?.length || 0));
+              const scoreB = ((gifRatingVotes[b.id]?.upvoters?.length || 0) - (gifRatingVotes[b.id]?.downvoters?.length || 0));
+              return scoreB - scoreA;
+            });
+          }
           break;
         case "trending":
         default:
@@ -755,7 +1049,7 @@ export default function Home() {
       }
     }
     return result;
-  }, [gifs, deferredSearch, selectedTag, gifSortBy, recentIds, favorites]);
+  }, [gifs, deferredSearch, selectedTag, gifSortBy, recentIndexMap, favorites, gifRatingVotes]);
 
   const feelLucky = useCallback(() => {
     const list = activeTab === "gif" ? gifs : templates;
@@ -768,34 +1062,225 @@ export default function Home() {
     }
   }, [templates, gifs, activeTab, navigate]);
 
+  const latestStateRef = useRef({
+    templates,
+    gifs,
+    activeTab,
+    runAgentSearch,
+    handleSelectTag,
+    navigate,
+    markRecent,
+  });
+
+  useEffect(() => {
+    latestStateRef.current = {
+      templates,
+      gifs,
+      activeTab,
+      runAgentSearch,
+      handleSelectTag,
+      navigate,
+      markRecent,
+    };
+  });
+
+  // Expose browser-side WebMCP tools so AI browser agents can interact directly
+  useEffect(() => {
+    return registerMemeForgeWebMCPTools([
+      {
+        name: "search_memes",
+        description:
+          "Filter MemeForge meme templates or GIFs using keyword search and optionally switch media tab.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Search keywords" },
+            tab: {
+              type: "string",
+              enum: ["still", "gif"],
+              description: "Target media tab",
+            },
+          },
+          required: ["query"],
+        },
+        execute: async ({ query: q, tab }) => {
+          const text = String(q || "").trim();
+          setSearchMode("keyword");
+          setAgentResult(null);
+          if (tab === "gif" || tab === "still") {
+            setActiveTab(tab);
+          }
+          setSearch(text);
+          const pool =
+            tab === "gif"
+              ? latestStateRef.current.gifs
+              : latestStateRef.current.templates;
+          const matches = pool
+            .filter((m) => m.name.toLowerCase().includes(text.toLowerCase()))
+            .slice(0, 10)
+            .map((m) => ({
+              id: m.id,
+              name: m.name,
+              url: m.url,
+              editorUrl: `/editor/template_${m.id}`,
+            }));
+          return { query: text, count: matches.length, matches };
+        },
+      },
+      {
+        name: "search_with_ai_agent",
+        description:
+          "Run semantic natural-language meme search with the MemeForge AI Search Agent, returning intent analysis, ranked templates, GIFs, and caption suggestions.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: {
+              type: "string",
+              description: "Natural-language mood, scenario, or topic",
+            },
+            type: { type: "string", enum: ["all", "still", "gif"] },
+          },
+          required: ["query"],
+        },
+        execute: async ({ query: q, type }) => {
+          const res = await latestStateRef.current.runAgentSearch(
+            String(q || ""),
+            type === "still" || type === "gif" ? type : "all",
+          );
+          return res || { success: false, error: "Agent search failed." };
+        },
+      },
+      {
+        name: "filter_trending_tag",
+        description:
+          "Filter MemeForge templates by trending category tag ID (e.g. viral, reactions, animals, gaming, work, relatable, movies, anime, classics, crypto, chill, all).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            tagId: { type: "string" },
+          },
+          required: ["tagId"],
+        },
+        execute: ({ tagId }) => {
+          const valid = TRENDING_TAGS.find((t) => t.id === tagId);
+          if (!valid) {
+            return {
+              success: false,
+              error: `Unknown tag '${tagId}'. Valid tags: ${TRENDING_TAGS.map((t) => t.id).join(", ")}`,
+            };
+          }
+          latestStateRef.current.handleSelectTag(valid.id);
+          return { success: true, selectedTag: valid.id, label: valid.label };
+        },
+      },
+      {
+        name: "open_meme_editor",
+        description:
+          "Open a specific meme template in the MemeForge editor, optionally pre-filling top and bottom captions.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            templateId: { type: "string", description: "Template ID" },
+            topText: { type: "string", description: "Optional top text" },
+            bottomText: { type: "string", description: "Optional bottom text" },
+          },
+          required: ["templateId"],
+        },
+        execute: ({ templateId, topText, bottomText }) => {
+          const found = latestStateRef.current.templates.find(
+            (t) => String(t.id) === String(templateId),
+          );
+          if (!found) {
+            return { success: false, error: `Template '${templateId}' not found.` };
+          }
+          const initialTexts: Array<{ text: string; position: "top" | "bottom" }> = [];
+          if (topText) initialTexts.push({ text: String(topText), position: "top" });
+          if (bottomText) initialTexts.push({ text: String(bottomText), position: "bottom" });
+          latestStateRef.current.markRecent(found.id);
+          latestStateRef.current.navigate(`/editor/template_${found.id}`, {
+            state: { template: found, initialTexts },
+          });
+          return {
+            success: true,
+            navigatedTo: `/editor/template_${found.id}`,
+            templateName: found.name,
+          };
+        },
+      },
+    ]);
+  }, []);
+
+  const copyAgentText = useCallback(async (label: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedEndpoint(label);
+      setTimeout(() => setCopiedEndpoint(null), 2000);
+      toast.success(`${label} copied`);
+    } catch {
+      toast.error("Failed to copy to clipboard");
+    }
+  }, []);
+
   return (
     <div className="space-y-6 animate-in fade-in duration-500">
-      <div className="text-center space-y-4 max-w-2xl mx-auto py-8">
+      <div className="text-center space-y-4 max-w-3xl mx-auto py-8">
         <h1 className="text-4xl sm:text-5xl font-black tracking-tighter text-zinc-900 dark:text-white">
           Create Epic Memes <span className="text-indigo-600 dark:text-indigo-400">Together</span>
         </h1>
         <p className="text-lg text-zinc-600 dark:text-zinc-400">
-          Start from a trending template, search for the perfect reaction, or
-          upload your own image.
+          Start from a trending template, ask the AI Search Agent by mood or
+          scenario, or connect an external AI agent.
         </p>
 
-        <div className="flex flex-col sm:flex-row items-center justify-center gap-3 max-w-2xl mx-auto mt-6 px-4">
+        <div className="flex flex-col sm:flex-row items-center justify-center gap-3 max-w-3xl mx-auto mt-6 px-4">
           <SearchBar
             value={search}
-            onChange={setSearch}
+            onChange={(val) => {
+              setSearch(val);
+              if (!val.trim()) {
+                setAgentResult(null);
+                setAgentError(null);
+              }
+            }}
+            mode={searchMode}
+            onModeChange={(nextMode) => {
+              setSearchMode(nextMode);
+              setAgentError(null);
+              if (nextMode === "keyword") {
+                setAgentResult(null);
+              }
+            }}
+            onSubmit={() => {
+              if (searchMode === "agent") {
+                void runAgentSearch();
+              }
+            }}
+            loading={agentLoading}
             placeholder="Search templates..."
             className="w-full sm:flex-1"
           />
-          <button
-            onClick={feelLucky}
-            className="flex items-center gap-2 px-6 py-3 bg-zinc-800 hover:bg-zinc-700 text-white rounded-full font-bold transition-all shadow-lg whitespace-nowrap text-sm group"
-          >
-            <Dices
-              className="w-5 h-5 text-indigo-400 animate-spin"
-              style={{ animationDuration: "4s" }}
-            />
-            I'm Feeling Lucky
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={feelLucky}
+              className="flex items-center gap-2 px-5 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-white rounded-full font-bold transition-all shadow-sm whitespace-nowrap shrink-0 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            >
+              <Dices
+                className="w-4 h-4 text-indigo-400 animate-spin"
+                style={{ animationDuration: "4s" }}
+              />
+              I'm Feeling Lucky
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowAgentApiModal(true)}
+              className="flex items-center gap-1.5 px-3.5 py-2.5 bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-zinc-200 rounded-full font-semibold transition-colors whitespace-nowrap shrink-0 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              title="Inspect AI Agent API & WebMCP tools"
+            >
+              <Code2 className="w-4 h-4 text-indigo-400" />
+              Agent API
+            </button>
+          </div>
         </div>
       </div>
 
@@ -815,6 +1300,142 @@ export default function Home() {
           searchQuery={search}
         />
       </div>
+
+      {/* AI Search Agent Error / Results Panel */}
+      {agentError && (
+        <div className="w-full max-w-7xl mx-auto px-2">
+          <div className="bg-red-950/50 border border-red-500/30 rounded-2xl p-4 flex items-start justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+              <div>
+                <p className="text-sm font-bold text-red-200">AI Search Agent Error</p>
+                <p className="text-xs text-red-300/90 mt-0.5">{agentError}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAgentError(null)}
+              className="p-1.5 text-red-300 hover:text-white rounded-lg transition-colors"
+              aria-label="Dismiss error"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {agentResult && (
+        <div className="w-full max-w-7xl mx-auto px-2">
+          <div className="bg-zinc-900 border border-indigo-500/30 rounded-2xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-indigo-400">
+                  <Bot className="w-4 h-4" />
+                  <span>AI Search Agent</span>
+                  <span className="text-zinc-500">·</span>
+                  <span className="text-zinc-400 font-medium normal-case">
+                    {agentResult.results.templates.length} templates ·{" "}
+                    {agentResult.results.gifs.length} GIFs
+                  </span>
+                </div>
+                <p className="text-sm font-medium text-zinc-100">
+                  {agentResult.agent.intentSummary}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {agentResult.agent.recommendedTag &&
+                  agentResult.agent.recommendedTag !== "all" && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleSelectTag(agentResult.agent.recommendedTag)
+                      }
+                      className="px-3 py-1.5 bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/30 text-indigo-300 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                    >
+                      Tag:{" "}
+                      {TRENDING_TAGS.find(
+                        (t) => t.id === agentResult.agent.recommendedTag,
+                      )?.label || agentResult.agent.recommendedTag}
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAgentResult(null);
+                    setSearchMode("keyword");
+                  }}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Clear Agent
+                </button>
+              </div>
+            </div>
+
+            {agentResult.agent.searchKeywords?.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-zinc-400 mr-1">
+                  Related keywords:
+                </span>
+                {agentResult.agent.searchKeywords.map((kw) => (
+                  <button
+                    key={kw}
+                    type="button"
+                    onClick={() => {
+                      setSearchMode("keyword");
+                      setAgentResult(null);
+                      setSearch(kw);
+                    }}
+                    className="px-2.5 py-1 bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 rounded-md text-xs font-medium transition-colors whitespace-nowrap"
+                  >
+                    {kw}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {agentResult.agent.suggestedCaptions?.length > 0 && (
+              <div className="space-y-2.5">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+                  Suggested Captions — Ready to Edit
+                </h3>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {agentResult.agent.suggestedCaptions.map((cap, idx) => (
+                    <div
+                      key={idx}
+                      className="bg-zinc-950/70 border border-white/10 rounded-xl p-3.5 flex flex-col justify-between gap-3"
+                    >
+                      <div className="space-y-1.5">
+                        <p className="text-xs font-bold text-indigo-400 truncate">
+                          {cap.templateHint}
+                        </p>
+                        {cap.topText && (
+                          <p className="text-xs text-zinc-200 font-medium">
+                            <span className="text-zinc-500">Top:</span> {cap.topText}
+                          </p>
+                        )}
+                        {cap.bottomText && (
+                          <p className="text-xs text-zinc-200 font-medium">
+                            <span className="text-zinc-500">Bottom:</span> {cap.bottomText}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openSuggestedCaptionInEditor(cap)}
+                        className="flex items-center justify-center gap-1.5 w-full py-2 px-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold transition-colors whitespace-nowrap"
+                      >
+                        <span>Open in Editor</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {recentCreations.length > 0 && (
         <div className="mb-8">
@@ -1032,13 +1653,23 @@ export default function Home() {
                 : "Search the wider web or create one instantly with AI."}
             </p>
 
-            <div className="flex flex-col sm:flex-row gap-4 mt-6">
+            <div className="flex flex-col sm:flex-row flex-wrap justify-center gap-3 mt-6">
               {selectedTag !== "all" && (
                 <button
                   onClick={handleClearFilters}
-                  className="px-6 py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold transition-all shadow-lg shadow-indigo-500/20"
+                  className="px-6 py-3 bg-zinc-800 hover:bg-zinc-700 text-white rounded-xl font-bold transition-all border border-white/10"
                 >
                   Show All Templates
+                </button>
+              )}
+              {search.trim() && (
+                <button
+                  onClick={() => void runAgentSearch(search, "still")}
+                  disabled={agentLoading}
+                  className="flex items-center justify-center gap-2 px-6 py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold transition-all shadow-lg shadow-indigo-500/20 disabled:opacity-50"
+                >
+                  <Bot className="w-5 h-5" />
+                  {agentLoading ? "Asking Agent..." : "Ask AI Search Agent"}
                 </button>
               )}
               <button
@@ -1171,7 +1802,17 @@ export default function Home() {
               Search the wider web or create one instantly with AI.
             </p>
 
-            <div className="flex flex-col sm:flex-row gap-4 mt-6">
+            <div className="flex flex-col sm:flex-row flex-wrap justify-center gap-3 mt-6">
+              {search.trim() && (
+                <button
+                  onClick={() => void runAgentSearch(search, "gif")}
+                  disabled={agentLoading}
+                  className="flex items-center justify-center gap-2 px-6 py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold transition-all shadow-lg shadow-indigo-500/20 disabled:opacity-50"
+                >
+                  <Bot className="w-5 h-5" />
+                  {agentLoading ? "Asking Agent..." : "Ask AI Search Agent"}
+                </button>
+              )}
               <button
                 onClick={searchWeb}
                 disabled={searchingWeb || generatingAI}
@@ -1336,6 +1977,152 @@ export default function Home() {
             toast.success("Template added to library!");
           }}
         />
+      )}
+
+      {showAgentApiModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="agent-api-title"
+          onClick={() => setShowAgentApiModal(false)}
+        >
+          <div
+            className="w-full max-w-xl bg-zinc-900 border border-white/10 rounded-2xl p-6 space-y-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <div className="flex items-center gap-2.5">
+                <Bot className="w-5 h-5 text-indigo-400" />
+                <h2
+                  id="agent-api-title"
+                  className="text-lg font-bold text-white"
+                >
+                  AI Agent Search Endpoints &amp; WebMCP
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAgentApiModal(false)}
+                className="p-1.5 text-zinc-400 hover:text-white rounded-lg transition-colors"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-zinc-300 leading-relaxed">
+              External AI agents, MCP clients, and browser agents can query
+              MemeForge search directly via JSON endpoints or browser WebMCP
+              tools.
+            </p>
+
+            <div className="space-y-2.5">
+              {[
+                {
+                  label: "Semantic Search",
+                  method: "POST",
+                  path: "/api/agent/search",
+                },
+                {
+                  label: "Tool Schemas",
+                  method: "GET",
+                  path: "/api/agent/tools",
+                },
+                {
+                  label: "Agent Manifest",
+                  method: "GET",
+                  path: "/.well-known/agent.json",
+                },
+                {
+                  label: "Template Catalog",
+                  method: "GET",
+                  path: "/api/templates",
+                },
+              ].map((ep) => {
+                const fullUrl = `${window.location.origin}${ep.path}`;
+                return (
+                  <div
+                    key={ep.path}
+                    className="flex items-center justify-between gap-3 bg-zinc-950 border border-white/10 rounded-xl px-3.5 py-2.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-zinc-200">
+                        {ep.label}{" "}
+                        <span className="text-indigo-400 font-mono ml-1">
+                          {ep.method}
+                        </span>
+                      </p>
+                      <p className="text-xs font-mono text-zinc-400 truncate">
+                        {ep.path}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void copyAgentText(ep.label, fullUrl)}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {copiedEndpoint === ep.label ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          Copy URL
+                        </>
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="bg-zinc-950 border border-white/10 rounded-xl p-3.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-zinc-300">
+                  Example Request
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyAgentText(
+                      "cURL",
+                      `curl -X POST "${window.location.origin}/api/agent/search" -H "Content-Type: application/json" -d '{"query":"debugging production bug at 3am","type":"all"}'`,
+                    )
+                  }
+                  className="text-xs font-semibold text-indigo-400 hover:text-indigo-300"
+                >
+                  Copy cURL
+                </button>
+              </div>
+              <pre className="text-[11px] font-mono text-zinc-400 overflow-x-auto leading-relaxed">
+{`POST /api/agent/search
+{ "query": "debugging production bug at 3am", "type": "all" }`}
+              </pre>
+            </div>
+
+            <div className="flex items-center justify-between text-xs text-zinc-400 pt-1">
+              <span>
+                Browser WebMCP:{" "}
+                <strong className="text-zinc-200">
+                  {isWebMCPSupported()
+                    ? "Active (4 tools registered)"
+                    : "Standby (no navigator.modelContext in this browser)"}
+                </strong>
+              </span>
+              <a
+                href="/api/agent/tools"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-indigo-400 hover:text-indigo-300 font-semibold whitespace-nowrap"
+              >
+                Open JSON Schema
+              </a>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

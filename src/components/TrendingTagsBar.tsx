@@ -299,16 +299,25 @@ export const TRENDING_TAGS: TrendingTag[] = [
   },
 ];
 
+const TAG_REGEX_MAP = new Map<string, RegExp>(
+  TRENDING_TAGS.filter((t) => t.id !== "all" && t.keywords.length > 0).map(
+    (t) => {
+      const escaped = t.keywords.map((kw) =>
+        kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      );
+      return [t.id, new RegExp(escaped.join("|"), "i")];
+    }
+  )
+);
+
 export function matchesTrendingTag(
   templateName: string,
   tagId: string
 ): boolean {
   if (tagId === "all") return true;
-  const tag = TRENDING_TAGS.find((t) => t.id === tagId);
-  if (!tag || tag.keywords.length === 0) return true;
-
-  const lowerName = templateName.toLowerCase();
-  return tag.keywords.some((kw) => lowerName.includes(kw.toLowerCase()));
+  const regex = TAG_REGEX_MAP.get(tagId);
+  if (!regex) return true;
+  return regex.test(templateName);
 }
 
 interface TrendingTagsBarProps {

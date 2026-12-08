@@ -49,6 +49,41 @@ export const MEME_FONTS: MemeFontOption[] = [
 ];
 
 const loadedGoogleFonts = new Set<string>();
+const fontWeightMap: Record<string, string> = {
+  "Barlow Condensed": "700",
+  "Cinzel": "700",
+  "Comic Neue": "700",
+  "Fredoka": "600",
+  "JetBrains Mono": "700",
+  "Montserrat": "800",
+  "Oswald": "700",
+  "Playfair Display": "700",
+  "Plus Jakarta Sans": "700",
+  "Poppins": "700",
+};
+
+function injectGoogleFontStylesheet(fontNames: string[]): void {
+  if (typeof document === "undefined") return;
+  const missing = fontNames.filter((name) => name && !loadedGoogleFonts.has(name));
+  if (missing.length === 0) return;
+
+  for (const name of missing) {
+    loadedGoogleFonts.add(name);
+  }
+
+  const familyParams = missing
+    .map((name) => {
+      const encoded = encodeURIComponent(name).replace(/%20/g, "+");
+      const weight = fontWeightMap[name];
+      return weight ? `family=${encoded}:wght@${weight}` : `family=${encoded}`;
+    })
+    .join("&");
+
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = `https://fonts.googleapis.com/css2?${familyParams}&display=swap`;
+  document.head.appendChild(link);
+}
 
 /**
  * Ensures a Google Font face is fetched and ready in document.fonts
@@ -64,12 +99,12 @@ export async function ensureFontLoaded(fontFamily: string): Promise<void> {
         fontFamily.toLowerCase().includes(f.googleName.toLowerCase())),
   );
 
-  const primaryName = matched?.googleName || fontFamily.split(",")[0].replace(/['"]/g, "").trim();
+  const primaryName =
+    matched?.googleName || fontFamily.split(",")[0].replace(/['"]/g, "").trim();
   if (!primaryName) return;
 
-  // Ensure stylesheet link exists if dynamically referenced
-  if (matched?.googleName && !loadedGoogleFonts.has(matched.googleName)) {
-    loadedGoogleFonts.add(matched.googleName);
+  if (matched?.googleName) {
+    injectGoogleFontStylesheet([matched.googleName]);
   }
 
   try {
@@ -161,6 +196,9 @@ export const FontPickerDropdown: React.FC<FontPickerDropdownProps> = ({
 
   useEffect(() => {
     if (open) {
+      injectGoogleFontStylesheet(
+        MEME_FONTS.map((f) => f.googleName).filter(Boolean) as string[],
+      );
       setTimeout(() => searchInputRef.current?.focus(), 20);
     } else {
       setQuery("");

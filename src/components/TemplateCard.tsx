@@ -37,11 +37,30 @@ const TemplateCard = memo(
     onFavorite,
     onMarkRecent,
   }: TemplateCardProps) => {
-    const [imgSrc, setImgSrc] = React.useState(template.url);
+    const fallbackUrls = React.useMemo(() => {
+      const candidates: string[] = [];
+      if (template.url) candidates.push(template.url);
+      if (template.previewUrl && template.previewUrl !== template.url) {
+        candidates.push(template.previewUrl);
+      }
+      if (template.url && template.url.startsWith("https://")) {
+        candidates.push(
+          `https://images.weserv.nl/?url=${encodeURIComponent(template.url)}&output=webp`
+        );
+        candidates.push(`/api/proxy-image?url=${encodeURIComponent(template.url)}`);
+      }
+      return candidates;
+    }, [template.url, template.previewUrl]);
+
+    const [fallbackIndex, setFallbackIndex] = React.useState(0);
 
     React.useEffect(() => {
-      setImgSrc(template.url);
-    }, [template.url]);
+      setFallbackIndex(0);
+    }, [template.url, template.previewUrl]);
+
+    const imgSrc =
+      fallbackUrls[fallbackIndex] ||
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
     const upvotes = votes?.upvoters?.length || 0;
     const downvotes = votes?.downvoters?.length || 0;
@@ -61,14 +80,10 @@ const TemplateCard = memo(
           <img
             src={imgSrc}
             loading="lazy"
-            onError={(e) => {
-              if (template.previewUrl && imgSrc !== template.previewUrl) {
-                setImgSrc(template.previewUrl);
-              } else {
-                setImgSrc(
-                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
-                );
-              }
+            onError={() => {
+              setFallbackIndex((prev) =>
+                prev < fallbackUrls.length ? prev + 1 : prev
+              );
             }}
             alt={template.name}
             decoding="async"

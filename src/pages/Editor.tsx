@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback, memo } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo, memo } from "react";
 import { useParams, useLocation, useNavigate, useSearchParams } from "react-router";
 import {
   Stage,
@@ -7,7 +7,7 @@ import {
   Text as KonvaText,
   Transformer,
   Rect,
-  Line,
+  Shape,
 } from "react-konva";
 import useImage from "use-image";
 import { v4 as uuidv4 } from "uuid";
@@ -38,7 +38,9 @@ import {
   RotateCw,
   Stamp,
   Link2,
-  Check
+  Check,
+  Wand2,
+  RefreshCw,
 } from "lucide-react";
 import { io, Socket } from "socket.io-client";
 import { useAuth } from "../contexts/AuthContext";
@@ -69,6 +71,50 @@ import {
 } from "../components/editor/FontPickerDropdown";
 import { saveRecentCreation, recordMetricEvent } from "../lib/localStorage";
 import { useVotes } from "../contexts/VotesContext";
+import { fetchWithRetry } from "../lib/apiClient";
+
+function useResilientImage(rawUrl: string | null | undefined) {
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    setAttempt(0);
+  }, [rawUrl]);
+
+  const candidates: Array<{ url: string; crossOrigin?: "anonymous" }> = [];
+  if (rawUrl) {
+    if (
+      rawUrl.startsWith("data:") ||
+      rawUrl.startsWith("blob:") ||
+      rawUrl.startsWith("/")
+    ) {
+      candidates.push({ url: rawUrl });
+    } else {
+      candidates.push({
+        url: `https://images.weserv.nl/?url=${encodeURIComponent(rawUrl)}&output=webp`,
+        crossOrigin: "anonymous",
+      });
+      if (rawUrl.startsWith("https://")) {
+        candidates.push({
+          url: `/api/proxy-image?url=${encodeURIComponent(rawUrl)}`,
+          crossOrigin: "anonymous",
+        });
+      }
+      candidates.push({ url: rawUrl, crossOrigin: "anonymous" });
+      candidates.push({ url: rawUrl });
+    }
+  }
+
+  const current = candidates[attempt] || { url: "", crossOrigin: undefined };
+  const [image, status] = useImage(current.url, current.crossOrigin);
+
+  useEffect(() => {
+    if (status === "failed" && attempt < candidates.length - 1) {
+      setAttempt((prev) => prev + 1);
+    }
+  }, [status, attempt, candidates.length]);
+
+  return [image, status] as const;
+}
 
 export default function Editor({
   template: propTemplate,
@@ -127,13 +173,7 @@ export default function Editor({
   
   const [isExporting, setIsExporting] = useState(false);
 
-  const getProxiedUrl = (url: string | null | undefined) => {
-    if (!url) return "";
-    if (url.startsWith("data:")) return url;
-    return `https://images.weserv.nl/?url=${encodeURIComponent(url)}&output=webp`;
-  };
-  
-  const [bgImage] = useImage(getProxiedUrl(template?.url), "anonymous");
+  const [bgImage] = useResilientImage(template?.url);
 
   const lastCenterRef = useRef<{ x: number; y: number } | null>(null);
   const lastDistRef = useRef<number>(0);
@@ -151,6 +191,14 @@ export default function Editor({
   const [quickCopiedLink, setQuickCopiedLink] = useState(false);
   const [activeFont, setActiveFont] = useState<string>("'Anton', Impact, sans-serif");
   const [generatingAI, setGeneratingAI] = useState(false);
+  const [suggestingCaptions, setSuggestingCaptions] = useState(false);
+  const [captionTopic, setCaptionTopic] = useState("");
+  const [captionSuggestions, setCaptionSuggestions] = useState<
+    Array<{ angle: string; topText: string; bottomText: string }>
+  >([]);
+  const [captionObservation, setCaptionObservation] = useState("");
+  const [activeSuggestionIdx, setActiveSuggestionIdx] = useState<number | null>(null);
+  const [captionError, setCaptionError] = useState<string | null>(null);
   const [watermark, setWatermark] = useState({
     enabled: false,
     text: "MemeForge",
@@ -213,7 +261,7 @@ export default function Editor({
   });
   const [logicalSize, setLogicalSize] = useState({ width: 800, height: 800 });
   const [uploadedImageUrl, setUploadedImageUrl] = useState<string | null>(null);
-  const [upImage] = useImage(getProxiedUrl(uploadedImageUrl), "anonymous");
+  const [upImage] = useResilientImage(uploadedImageUrl);
 
   useEffect(() => {
     if (bgImage) {
@@ -275,14 +323,78 @@ export default function Editor({
     }
   }, [id, isRoom, location.search]);
 
+  const initialTextsParam = location.state?.initialTexts as
+    | Array<{ text: string; position?: "top" | "bottom" }>
+    | undefined;
+  const appliedInitialTextsRef = useRef(false);
+
+  useEffect(() => {
+    if (appliedInitialTextsRef.current) return;
+    if (!initialTextsParam || initialTextsParam.length === 0) return;
+    const params = new URLSearchParams(location.search);
+    if (params.get("share")) return;
+    if (objectsRef.current.length > 0) return;
+    if (template?.url && !bgImage) return;
+
+    const width = bgImage?.width || template?.width || 800;
+    const height = bgImage?.height || template?.height || 800;
+    const fontSize = Math.max(30, Math.min(54, Math.round(width / 15)));
+
+    const prefilled: CanvasObject[] = initialTextsParam
+      .filter((item) => item?.text?.trim())
+      .map((item, idx) => {
+        const pos = item.position || (idx === 0 ? "top" : "bottom");
+        const y =
+          pos === "bottom"
+            ? Math.max(40, height - fontSize * 1.8)
+            : Math.max(24, Math.round(height * 0.05));
+        return {
+          id: uuidv4(),
+          type: "text",
+          x: Math.max(24, Math.round(width * 0.08)),
+          y,
+          text: item.text.trim().toUpperCase(),
+          fontSize,
+          fontFamily: activeFont,
+          fill: "#ffffff",
+          stroke: "#000000",
+          strokeWidth: 2,
+          draggable: true,
+        };
+      });
+
+    if (prefilled.length > 0) {
+      appliedInitialTextsRef.current = true;
+      setObjects(prefilled);
+      setHistory([prefilled]);
+      setHistoryStep(0);
+      historyStepRef.current = 0;
+      setSelectedId(prefilled[0].id);
+      ensureFontLoaded(activeFont).then(() => {
+        stageRef.current?.batchDraw();
+      });
+    }
+  }, [
+    initialTextsParam,
+    location.search,
+    template?.url,
+    template?.width,
+    template?.height,
+    bgImage,
+    activeFont,
+  ]);
+
+  const userName = user?.displayName || "Anonymous";
+  const userPhoto = user?.photoURL;
+
   useEffect(() => {
     const s = io(window.location.origin);
     setSocket(s);
 
     if (roomId) {
       s.emit("join-room", roomId, {
-        name: user?.displayName || "Anonymous",
-        photo: user?.photoURL,
+        name: userName,
+        photo: userPhoto,
       });
     }
 
@@ -299,13 +411,10 @@ export default function Editor({
       setObjects(newObjects);
     });
 
-    s.on("user-joined", (u) => console.log("User joined", u));
-    s.on("user-left", (uId) => console.log("User left", uId));
-
     return () => {
       s.disconnect();
     };
-  }, [roomId, user]);
+  }, [roomId, userName, userPhoto]);
 
   useEffect(() => {
     let animationFrameId: number;
@@ -347,36 +456,55 @@ export default function Editor({
     };
   }, []);
 
-  // Auto-save logic
+  // Auto-save to local history in idle time to avoid main-thread canvas export stutters
   useEffect(() => {
     if (!hasUnsavedChanges || !stageRef.current) return;
-    
-    // Auto-save to local history
-    const localTimer = setTimeout(() => {
-      try {
-        const title = template?.name || "Custom Meme";
-        let thumbUrl = uploadedImageUrl || template?.url || "";
-        
-        if (stageRef.current) {
-          try {
-            thumbUrl = stageRef.current.toDataURL({
-              pixelRatio: 150 / Math.max(stageRef.current.width() || 1, stageRef.current.height() || 1),
-              mimeType: "image/jpeg",
-              quality: 0.5
-            });
-          } catch(e) { } // Ignore CORS taint errors
-        }
 
-        saveRecentCreation({
-          id: roomId,
-          title,
-          thumbnailUrl: thumbUrl,
-          createdAt: new Date().toISOString()
-        });
-      } catch(e) {}
+    let idleId: number | null = null;
+    const localTimer = setTimeout(() => {
+      const saveSnapshot = () => {
+        try {
+          const title = template?.name || "Custom Meme";
+          let thumbUrl = uploadedImageUrl || template?.url || "";
+
+          if (stageRef.current) {
+            try {
+              thumbUrl = stageRef.current.toDataURL({
+                pixelRatio: 150 / Math.max(stageRef.current.width() || 1, stageRef.current.height() || 1),
+                mimeType: "image/jpeg",
+                quality: 0.5,
+              });
+            } catch {
+              // Ignore CORS taint errors
+            }
+          }
+
+          saveRecentCreation({
+            id: roomId,
+            title,
+            thumbnailUrl: thumbUrl,
+            createdAt: new Date().toISOString(),
+          });
+        } catch {}
+      };
+
+      const win = window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      };
+      if (typeof win.requestIdleCallback === "function") {
+        idleId = win.requestIdleCallback(saveSnapshot, { timeout: 2000 });
+      } else {
+        saveSnapshot();
+      }
     }, 3000);
 
-    return () => clearTimeout(localTimer);
+    return () => {
+      clearTimeout(localTimer);
+      if (idleId !== null) {
+        (window as any).cancelIdleCallback?.(idleId);
+      }
+    };
   }, [objects, hasUnsavedChanges, roomId, template?.name, template?.url, uploadedImageUrl]);
 
   useEffect(() => {
@@ -615,11 +743,15 @@ export default function Editor({
     try {
       // 1. Get meme layout and background idea via chat-to-meme
       toast.info("Thinking of a meme idea...");
-      const chatRes = await fetch("/api/chat-to-meme", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: prompt }),
-      });
+      const chatRes = await fetchWithRetry(
+        "/api/chat-to-meme",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: prompt }),
+        },
+        { retries: 1, timeoutMs: 22000 },
+      );
       if (!chatRes.ok) {
         const errorData = await chatRes.json().catch(() => null);
         let errMsg = errorData?.error || "Failed to chat-to-meme";
@@ -641,11 +773,15 @@ export default function Editor({
       
       // 2. Generate the background image
       toast.info(`Generating image: ${newMemeData.backgroundPrompt}`);
-      const bgRes = await fetch("/api/generate-meme", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: newMemeData.backgroundPrompt }),
-      });
+      const bgRes = await fetchWithRetry(
+        "/api/generate-meme",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: newMemeData.backgroundPrompt }),
+        },
+        { retries: 1, timeoutMs: 25000 },
+      );
       if (!bgRes.ok) {
         const errorData = await bgRes.json().catch(() => null);
         let errMsg = errorData?.error || "Failed to generate background";
@@ -693,19 +829,191 @@ export default function Editor({
     }
   };
 
+  const wrapMemeCaption = useCallback((rawText: string, maxChars = 24) => {
+    const words = rawText.trim().toUpperCase().split(/\s+/);
+    const lines: string[] = [];
+    let current = "";
+    for (const word of words) {
+      const next = current ? `${current} ${word}` : word;
+      if (current && next.length > maxChars) {
+        lines.push(current);
+        current = word;
+      } else {
+        current = next;
+      }
+    }
+    if (current) lines.push(current);
+    return lines.join("\n");
+  }, []);
+
+  const applyCaptionSuggestion = useCallback(
+    (
+      suggestion: { angle: string; topText: string; bottomText: string },
+      index?: number,
+    ) => {
+      const width = logicalSize.width || 800;
+      const height = logicalSize.height || 800;
+      const fontSize = Math.max(28, Math.min(52, Math.round(width / 16)));
+      const maxChars = Math.max(18, Math.round((width * 0.84) / (fontSize * 0.58)));
+      const x = Math.max(20, Math.round(width * 0.06));
+
+      const nextTextObjs: CanvasObject[] = [];
+      if (suggestion.topText?.trim()) {
+        nextTextObjs.push({
+          id: uuidv4(),
+          type: "text",
+          x,
+          y: Math.max(18, Math.round(height * 0.04)),
+          text: wrapMemeCaption(suggestion.topText, maxChars),
+          fontSize,
+          fontFamily: activeFont,
+          fill: "#ffffff",
+          stroke: "#000000",
+          strokeWidth: 2,
+          draggable: true,
+        });
+      }
+      if (suggestion.bottomText?.trim()) {
+        const wrappedBottom = wrapMemeCaption(suggestion.bottomText, maxChars);
+        const lineCount = wrappedBottom.split("\n").length;
+        const bottomY = Math.max(
+          Math.round(height * 0.55),
+          Math.round(height - lineCount * fontSize * 1.18 - height * 0.04),
+        );
+        nextTextObjs.push({
+          id: uuidv4(),
+          type: "text",
+          x,
+          y: bottomY,
+          text: wrappedBottom,
+          fontSize,
+          fontFamily: activeFont,
+          fill: "#ffffff",
+          stroke: "#000000",
+          strokeWidth: 2,
+          draggable: true,
+        });
+      }
+
+      if (nextTextObjs.length === 0) return;
+
+      const nonTextObjs = objectsRef.current.filter((o) => o.type !== "text");
+      emitUpdate([...nonTextObjs, ...nextTextObjs]);
+      setSelectedId(nextTextObjs[0].id);
+      if (typeof index === "number") {
+        setActiveSuggestionIdx(index);
+      }
+      ensureFontLoaded(activeFont).then(() => {
+        stageRef.current?.batchDraw();
+      });
+    },
+    [logicalSize.width, logicalSize.height, activeFont, emitUpdate, wrapMemeCaption],
+  );
+
+  const extractTemplateSnapshot = useCallback((): string | undefined => {
+    const sourceImg = upImage || bgImage;
+    if (!sourceImg) return undefined;
+    try {
+      const maxDim = 512;
+      const w = sourceImg.naturalWidth || sourceImg.width || 512;
+      const h = sourceImg.naturalHeight || sourceImg.height || 512;
+      const scale = Math.min(1, maxDim / Math.max(w, h));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return undefined;
+      ctx.drawImage(sourceImg, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL("image/jpeg", 0.8);
+    } catch {
+      return undefined;
+    }
+  }, [upImage, bgImage]);
+
+  const handleGenerateMemeCaptions = useCallback(
+    async (forceRefresh = false) => {
+      if (suggestingCaptions) return;
+
+      const imageBase64 = extractTemplateSnapshot();
+      const imageUrl = uploadedImageUrl || template?.url;
+      const templateName = template?.name;
+
+      if (!imageBase64 && !imageUrl && !templateName && !captionTopic.trim()) {
+        toast.info("Select a meme template, upload an image, or enter a topic first.");
+        return;
+      }
+
+      setSuggestingCaptions(true);
+      setCaptionError(null);
+
+      try {
+        const res = await fetchWithRetry(
+          "/api/suggest-captions",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              templateName,
+              imageUrl: !imageBase64 && imageUrl?.startsWith("https://") ? imageUrl : undefined,
+              imageBase64,
+              topic: captionTopic.trim() || undefined,
+              boxCount: template?.box_count || 2,
+              refresh: forceRefresh,
+            }),
+          },
+          { retries: 1, timeoutMs: 22000 },
+        );
+
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          throw new Error(data?.error || "Failed to generate meme captions.");
+        }
+
+        const list = Array.isArray(data.suggestions) ? data.suggestions : [];
+        if (list.length === 0) {
+          throw new Error("Gemini did not return any captions for this template.");
+        }
+
+        setCaptionSuggestions(list);
+        setCaptionObservation(data.templateObservation || "");
+        applyCaptionSuggestion(list[0], 0);
+        toast.success("Witty captions generated with Gemini!");
+      } catch (err: any) {
+        const msg =
+          err?.name === "AbortError"
+            ? "Caption request timed out. Please try again."
+            : err?.message || "Failed to suggest captions.";
+        setCaptionError(msg);
+        toast.error(msg);
+      } finally {
+        setSuggestingCaptions(false);
+      }
+    },
+    [
+      suggestingCaptions,
+      extractTemplateSnapshot,
+      uploadedImageUrl,
+      template?.url,
+      template?.name,
+      template?.box_count,
+      captionTopic,
+      applyCaptionSuggestion,
+    ],
+  );
+
   const handleAIGenerateBackground = async (prompt: string) => {
     if (!prompt) return;
     setGeneratingAI(true);
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 20000);
-      const res = await fetch("/api/generate-meme", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: prompt }),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
+      const res = await fetchWithRetry(
+        "/api/generate-meme",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: prompt }),
+        },
+        { retries: 1, timeoutMs: 25000 },
+      );
 
       if (!res.ok) { const errorData = await res.json().catch(() => null); let errMsg = errorData?.error || "AI Generator request failed"; if (errMsg && typeof errMsg === "string" && errMsg.includes("dunning decision")) { errMsg = "Your Google Cloud billing account is suspended (unpaid balance). Please check your billing settings."; } throw new Error(errMsg); }
 
@@ -1227,7 +1535,7 @@ export default function Editor({
       }
 
       emitUpdate(
-        objects.map((o) =>
+        objectsRef.current.map((o) =>
           o.id === textNode.id() ? { ...o, text: textNode.text() } : o,
         ),
       );
@@ -1243,7 +1551,16 @@ export default function Editor({
     setTimeout(() => {
       window.addEventListener("click", handleOutsideClick);
     }, 0);
-  }, [objects, emitUpdate]);
+  }, [emitUpdate]);
+
+  const selectedObj = useMemo(
+    () => (selectedId ? objects.find((o) => o.id === selectedId) : undefined),
+    [objects, selectedId],
+  );
+  const hasTextObjects = useMemo(
+    () => objects.some((o) => o.type === "text"),
+    [objects],
+  );
 
   const fitScale = Math.max(
     0.1,
@@ -1498,6 +1815,8 @@ export default function Editor({
                   width={logicalSize.width}
                   height={logicalSize.height}
                   opacity={isBackgroundAnimatedGif && !isExporting ? 0 : 1}
+                  listening={false}
+                  perfectDrawEnabled={false}
                 />
               ) : (
                 <Rect
@@ -1506,51 +1825,40 @@ export default function Editor({
                   fill="#ffffff"
                   name="bg bg-image-node"
                   opacity={isBackgroundAnimatedGif && !isExporting ? 0 : 1}
+                  listening={false}
+                  perfectDrawEnabled={false}
                 />
               )}
 
-              {/* Grid Layout (if enabled) */}
+              {/* Grid Layout rendered in a single canvas Shape for speed */}
               {isGridEnabled && !isExporting && (
-                  (() => {
-                    const lines = [];
+                <Shape
+                  listening={false}
+                  perfectDrawEnabled={false}
+                  sceneFunc={(ctx) => {
                     const SNAP_SIZE = 20;
-                    const strokeColor = isBackgroundAnimatedGif ? "rgba(255, 255, 255, 0.4)" : "rgba(0, 0, 0, 0.2)";
-                    for (let i = 1; i < logicalSize.width / SNAP_SIZE; i++) {
-                      lines.push(
-                        <Line
-                          key={`v-${i}`}
-                          points={[
-                            Math.round(i * SNAP_SIZE),
-                            0,
-                            Math.round(i * SNAP_SIZE),
-                            logicalSize.height,
-                          ]}
-                          stroke={strokeColor}
-                          strokeWidth={1 / renderScale}
-                          dash={[5, 5]}
-                          listening={false}
-                        />
-                      );
+                    const strokeColor = isBackgroundAnimatedGif
+                      ? "rgba(255, 255, 255, 0.4)"
+                      : "rgba(0, 0, 0, 0.2)";
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.strokeStyle = strokeColor;
+                    ctx.lineWidth = 1 / renderScale;
+                    ctx.setLineDash([5, 5]);
+                    for (let x = SNAP_SIZE; x < logicalSize.width; x += SNAP_SIZE) {
+                      const rx = Math.round(x);
+                      ctx.moveTo(rx, 0);
+                      ctx.lineTo(rx, logicalSize.height);
                     }
-                    for (let j = 1; j < logicalSize.height / SNAP_SIZE; j++) {
-                      lines.push(
-                        <Line
-                          key={`h-${j}`}
-                          points={[
-                            0,
-                            Math.round(j * SNAP_SIZE),
-                            logicalSize.width,
-                            Math.round(j * SNAP_SIZE),
-                          ]}
-                          stroke={strokeColor}
-                          strokeWidth={1 / renderScale}
-                          dash={[5, 5]}
-                          listening={false}
-                        />
-                      );
+                    for (let y = SNAP_SIZE; y < logicalSize.height; y += SNAP_SIZE) {
+                      const ry = Math.round(y);
+                      ctx.moveTo(0, ry);
+                      ctx.lineTo(logicalSize.width, ry);
                     }
-                    return lines;
-                  })()
+                    ctx.stroke();
+                    ctx.restore();
+                  }}
+                />
               )}
 
               {/* Draggable Objects */}
@@ -1630,6 +1938,7 @@ export default function Editor({
                   shadowOffsetY={1}
                   opacity={watermark.opacity}
                   listening={false}
+                  perfectDrawEnabled={false}
                 />
               )}
             </Layer>
@@ -1674,7 +1983,114 @@ export default function Editor({
             </div>
 
             <div className="flex flex-col gap-3">
-              <div className="mb-4">
+              {/* Primary Template-Aware Gemini Caption Generator */}
+              <div className="p-3.5 bg-indigo-500/10 border border-indigo-500/30 rounded-2xl space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-indigo-300 uppercase tracking-wider flex items-center gap-1.5">
+                    <Wand2 className="w-3.5 h-3.5 text-indigo-400" />
+                    AI Caption Writer
+                  </span>
+                  {captionSuggestions.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleGenerateMemeCaptions(true)}
+                      disabled={suggestingCaptions}
+                      className="flex items-center gap-1 text-[11px] font-semibold text-indigo-300 hover:text-white transition-colors disabled:opacity-50"
+                      title="Generate fresh caption ideas"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${suggestingCaptions ? "animate-spin" : ""}`} />
+                      New Ideas
+                    </button>
+                  )}
+                </div>
+
+                <input
+                  type="text"
+                  value={captionTopic}
+                  onChange={(e) => setCaptionTopic(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleGenerateMemeCaptions(false);
+                    }
+                  }}
+                  placeholder="Optional topic (e.g. Friday deploys)..."
+                  className="w-full bg-zinc-950/80 border border-white/10 rounded-lg px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500/60"
+                />
+
+                <button
+                  type="button"
+                  onClick={() => void handleGenerateMemeCaptions(captionSuggestions.length > 0)}
+                  disabled={suggestingCaptions}
+                  className="flex items-center justify-center gap-2 w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold text-xs uppercase tracking-wider transition-all shadow-lg shadow-indigo-500/20 disabled:opacity-50"
+                >
+                  {suggestingCaptions ? (
+                    <>
+                      <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                      <span>Writing Captions...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-4 h-4 text-amber-300" />
+                      <span>Generate Meme</span>
+                    </>
+                  )}
+                </button>
+
+                {captionError && (
+                  <p className="text-[11px] text-rose-300 bg-rose-950/60 border border-rose-500/30 rounded-lg px-2.5 py-2 leading-snug">
+                    {captionError}
+                  </p>
+                )}
+
+                {captionSuggestions.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    {captionObservation && (
+                      <p className="text-[11px] text-zinc-400 leading-snug px-0.5">
+                        {captionObservation}
+                      </p>
+                    )}
+                    <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                      {captionSuggestions.map((s, idx) => {
+                        const isActive = activeSuggestionIdx === idx;
+                        return (
+                          <button
+                            key={`${s.angle}-${idx}`}
+                            type="button"
+                            onClick={() => applyCaptionSuggestion(s, idx)}
+                            className={`w-full text-left p-2.5 rounded-xl border transition-all ${
+                              isActive
+                                ? "bg-indigo-600/25 border-indigo-400/60 text-white"
+                                : "bg-zinc-950/70 border-white/10 hover:border-indigo-400/40 text-zinc-200"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2 mb-1">
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-300">
+                                {s.angle}
+                              </span>
+                              <span className="text-[10px] font-semibold text-zinc-400">
+                                {isActive ? "Applied" : "Use"}
+                              </span>
+                            </div>
+                            {s.topText && (
+                              <p className="text-xs font-semibold leading-snug">
+                                {s.topText}
+                              </p>
+                            )}
+                            {s.bottomText && (
+                              <p className="text-xs text-zinc-300 leading-snug mt-0.5">
+                                {s.bottomText}
+                              </p>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="mb-2">
                 <AIMemeChatInput
                   onGenerateMeme={handleAIGenerateMeme}
                   generatingAI={generatingAI}
@@ -1758,24 +2174,24 @@ export default function Editor({
                   id="sidebar-google-font-picker"
                   label="Text Font"
                   helperText={
-                    objects.find((o) => o.id === selectedId)?.type === "text"
+                    selectedObj?.type === "text"
                       ? "Applies to selected text"
                       : "Default for new text"
                   }
                   value={
-                    (objects.find((o) => o.id === selectedId)?.type === "text"
-                      ? objects.find((o) => o.id === selectedId)?.fontFamily
+                    (selectedObj?.type === "text"
+                      ? selectedObj?.fontFamily
                       : activeFont) || activeFont
                   }
                   onChange={handleSelectFont}
                 />
-                {objects.some((o) => o.type === "text") && (
+                {hasTextObjects && (
                   <button
                     type="button"
                     onClick={() => {
                       const currentFont =
-                        (objects.find((o) => o.id === selectedId)?.type === "text"
-                          ? objects.find((o) => o.id === selectedId)?.fontFamily
+                        (selectedObj?.type === "text"
+                          ? selectedObj?.fontFamily
                           : activeFont) || activeFont;
                       handleApplyFontToAllText(currentFont);
                     }}
@@ -1879,8 +2295,7 @@ export default function Editor({
             </div>
           )}
 
-          {selectedId &&
-            objects.find((o) => o.id === selectedId)?.type === "text" && (
+          {selectedObj?.type === "text" && (
               <div className="border-t border-white/5 pt-6">
                 <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-widest mb-4">
                   Text Customization
@@ -1890,10 +2305,7 @@ export default function Editor({
                     <FontPickerDropdown
                       id="layer-google-font-picker"
                       label="Font Family"
-                      value={
-                        objects.find((o) => o.id === selectedId)?.fontFamily ||
-                        activeFont
-                      }
+                      value={selectedObj.fontFamily || activeFont}
                       onChange={handleSelectFont}
                     />
                   </div>
@@ -1901,10 +2313,7 @@ export default function Editor({
                     <label className="text-[10px] text-zinc-400 uppercase flex justify-between mb-2">
                       <span>Font Size</span>
                       <span>
-                        {Math.round(
-                          objects.find((o) => o.id === selectedId)?.fontSize ||
-                            40,
-                        )}
+                        {Math.round(selectedObj.fontSize || 40)}
                         px
                       </span>
                     </label>
@@ -1912,10 +2321,7 @@ export default function Editor({
                       type="range"
                       min="10"
                       max="300"
-                      value={Math.round(
-                        objects.find((o) => o.id === selectedId)?.fontSize ||
-                          40,
-                      )}
+                      value={Math.round(selectedObj.fontSize || 40)}
                       onChange={(e) => {
                         const newObjs = objects.map((o) =>
                           o.id === selectedId
@@ -1941,10 +2347,7 @@ export default function Editor({
                               <div className="flex items-center gap-2 bg-zinc-950 border border-white/10 rounded-lg p-1">
                                 <input
                                   type="color"
-                                  value={
-                                    objects.find((o) => o.id === selectedId)?.fill ||
-                                    "#ffffff"
-                                  }
+                                  value={selectedObj.fill || "#ffffff"}
                                   onChange={(e) => {
                                     const newObjs = objects.map((o) =>
                                       o.id === selectedId
@@ -1957,7 +2360,7 @@ export default function Editor({
                                   className="w-6 h-6 rounded shrink-0 cursor-pointer p-0 border-0 bg-transparent"
                                 />
                                 <span className="text-xs text-zinc-400 font-mono uppercase truncate">
-                                  {objects.find((o) => o.id === selectedId)?.fill || "#ffffff"}
+                                  {selectedObj.fill || "#ffffff"}
                                 </span>
                               </div>
                               <div className="flex flex-wrap gap-1.5">
@@ -1985,10 +2388,7 @@ export default function Editor({
                               <div className="flex items-center gap-2 bg-zinc-950 border border-white/10 rounded-lg p-1">
                                 <input
                                   type="color"
-                                  value={
-                                    objects.find((o) => o.id === selectedId)?.stroke ||
-                                    "#000000"
-                                  }
+                                  value={selectedObj.stroke || "#000000"}
                                   onChange={(e) => {
                                     const newObjs = objects.map((o) =>
                                       o.id === selectedId
@@ -2001,7 +2401,7 @@ export default function Editor({
                                   className="w-6 h-6 rounded shrink-0 cursor-pointer p-0 border-0 bg-transparent"
                                 />
                                 <span className="text-xs text-zinc-400 font-mono uppercase truncate">
-                                  {objects.find((o) => o.id === selectedId)?.stroke || "#000000"}
+                                  {selectedObj.stroke || "#000000"}
                                 </span>
                               </div>
                               <div className="flex flex-wrap gap-1.5">
@@ -2028,17 +2428,13 @@ export default function Editor({
                   <div>
                     <label className="text-[10px] text-zinc-400 uppercase mb-2 block">
                       Stroke Width:{" "}
-                      {objects.find((o) => o.id === selectedId)?.strokeWidth ??
-                        2}
+                      {selectedObj.strokeWidth ?? 2}
                     </label>
                     <input
                       type="range"
                       min="0"
                       max="10"
-                      value={
-                        objects.find((o) => o.id === selectedId)?.strokeWidth ??
-                        2
-                      }
+                      value={selectedObj.strokeWidth ?? 2}
                       onChange={(e) => {
                         const newObjs = objects.map((o) =>
                           o.id === selectedId
@@ -2054,15 +2450,13 @@ export default function Editor({
                   <div>
                     <label className="text-[10px] text-zinc-400 uppercase mb-2 block">
                       Stroke Dash:{" "}
-                      {objects.find((o) => o.id === selectedId)?.dash?.[0] ?? 0}
+                      {selectedObj.dash?.[0] ?? 0}
                     </label>
                     <input
                       type="range"
                       min="0"
                       max="50"
-                      value={
-                        objects.find((o) => o.id === selectedId)?.dash?.[0] ?? 0
-                      }
+                      value={selectedObj.dash?.[0] ?? 0}
                       onChange={(e) => {
                         const val = parseInt(e.target.value);
                         const dash = val === 0 ? undefined : [val, val];
@@ -2079,9 +2473,7 @@ export default function Editor({
                     <input
                       type="checkbox"
                       id="text-shadow-toggle"
-                      checked={
-                        objects.find((o) => o.id === selectedId)?.shadowEnabled ?? false
-                      }
+                      checked={selectedObj.shadowEnabled ?? false}
                       onChange={(e) => {
                         const enabled = e.target.checked;
                         const newObjs = objects.map((o) =>
@@ -2095,7 +2487,7 @@ export default function Editor({
                       Enable Text Shadow
                     </label>
                   </div>
-                  {objects.find((o) => o.id === selectedId)?.shadowEnabled && (
+                  {selectedObj.shadowEnabled && (
                     <div>
                       <label className="text-[10px] text-zinc-400 uppercase mb-2 block">
                         Shadow Color
@@ -2103,10 +2495,7 @@ export default function Editor({
                       <div className="flex items-center gap-2 bg-zinc-950 border border-white/10 rounded-lg p-1">
                         <input
                           type="color"
-                          value={
-                            objects.find((o) => o.id === selectedId)?.shadowColor ||
-                            "#000000"
-                          }
+                          value={selectedObj.shadowColor || "#000000"}
                           onChange={(e) => {
                             const newObjs = objects.map((o) =>
                               o.id === selectedId
@@ -2119,7 +2508,7 @@ export default function Editor({
                           className="w-6 h-6 rounded shrink-0 cursor-pointer p-0 border-0 bg-transparent"
                         />
                         <span className="text-xs text-zinc-400 font-mono uppercase truncate">
-                          {objects.find((o) => o.id === selectedId)?.shadowColor || "#000000"}
+                          {selectedObj.shadowColor || "#000000"}
                         </span>
                       </div>
                     </div>
@@ -2128,8 +2517,7 @@ export default function Editor({
               </div>
             )}
 
-          {selectedId &&
-            objects.find((o) => o.id === selectedId)?.type === "image" && (
+          {selectedObj?.type === "image" && (
               <div className="border-t border-white/5 pt-6">
                 <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-widest mb-4">
                   Image Customization
@@ -2140,10 +2528,7 @@ export default function Editor({
                       Filter Effect
                     </label>
                     <select
-                      value={
-                        objects.find((o) => o.id === selectedId)?.filter ||
-                        "none"
-                      }
+                      value={selectedObj.filter || "none"}
                       onChange={(e) => {
                         const val = e.target.value as any;
                         const newObjs = objects.map((o) =>

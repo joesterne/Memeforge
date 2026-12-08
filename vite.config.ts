@@ -45,7 +45,18 @@ export default defineConfig(({mode}) => {
     build: {
       target: 'esnext',
       minify: 'esbuild',
-      cssMinify: true
+      cssMinify: true,
+      rollupOptions: {
+        output: {
+          manualChunks: {
+            'react-vendor': ['react', 'react-dom', 'react-router'],
+            'firebase-vendor': ['firebase/app', 'firebase/auth', 'firebase/firestore', 'firebase/storage'],
+            'canvas-vendor': ['konva', 'react-konva', 'use-image'],
+            'charts-vendor': ['recharts'],
+            'motion-vendor': ['motion'],
+          },
+        },
+      },
     },
     resolve: {
       alias: {
